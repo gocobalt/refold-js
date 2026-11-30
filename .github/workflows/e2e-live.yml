@@ -25,6 +25,8 @@ jobs:
       group: e2e-live-uat
       cancel-in-progress: false
     timeout-minutes: 30
+    outputs:
+      summary: ${{ steps.summary.outputs.text }}
     env:
       REFOLD_BASE_URL: ${{ vars.REFOLD_BASE_URL || 'https://uat.refold.ai' }}
       REFOLD_ENVIRONMENT: ${{ vars.REFOLD_ENVIRONMENT || 'test' }}
@@ -55,22 +57,40 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium webkit
-      - run: npx playwright test --project=chromium --project=webkit
+      - name: Run live connect cases
+        run: npx playwright test --project=chromium --project=webkit --reporter=list,json
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_NAME: results.json
 
-  # A separate job so it also fires when e2e-live hits its timeout or is cancelled, which stops the
-  # job's own remaining steps.
+      # Runs even when the tests fail, so the Slack alert can name the failed cases. Exposes the
+      # summary as a job output for the notify job (a separate job can't read this one's filesystem).
+      - name: Build failure summary
+        id: summary
+        if: always()
+        run: |
+          {
+            echo "text<<SUMMARY_EOF"
+            node .github/scripts/pw-failures.mjs results.json
+            echo "SUMMARY_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  # Nightly only: a scheduled failure is the unattended one worth a ping. A manual (workflow_dispatch)
+  # run is watched live, and a release-gating failure already blocks the publish. A separate job so it
+  # still fires when e2e-live times out or is cancelled, which stops that job's own remaining steps.
   notify:
     needs: e2e-live
-    if: failure() || cancelled()
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     steps:
       - name: Notify Slack
         env:
           SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          TRIGGER: ${{ github.event_name }}
+          SUMMARY: ${{ needs.e2e-live.outputs.summary }}
         run: |
           [ -n "$SLACK_WEBHOOK" ] || { echo "::warning::SLACK_WEBHOOK_URL is not set; no alert sent."; exit 0; }
-          payload=$(jq -n --arg url "$RUN_URL" --arg trigger "$TRIGGER" \
-            '{ text: (":x: *Live E2E failed* — refold-js (" + $trigger + ")\n<" + $url + "|View run>") }')
+          # Empty when e2e-live was cancelled before the summary step ran.
+          detail="${SUMMARY:-The run was cancelled or timed out before tests finished.}"
+          payload=$(jq -n --arg url "$RUN_URL" --arg detail "$detail" \
+            '{ text: (":x: *Live E2E failed* — refold-js nightly\n" + $detail + "\n<" + $url + "|View run>") }')
           curl -fsS -X POST "$SLACK_WEBHOOK" -H "Content-Type: application/json" -d "$payload"
