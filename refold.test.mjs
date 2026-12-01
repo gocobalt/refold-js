@@ -606,3 +606,371 @@ test("connect: the popup opens before the pre-connect snapshot resolves [regress
     resolveSnapshot({ connected_accounts: [] });
     assert.equal(await result, false);
 });
+
+// ── connect(): OAuth polling (DEV-7913 items 14–22) ──────────────────────────
+// These mirror the private timing constants in refold.ts.
+const POLL_INTERVAL = 3_000;
+const POLL_GRACE = 6_000;
+const DEFAULT_CONNECT_TIMEOUT = 180_000;
+
+/** Drains pending microtasks (fetch/json continuations) between timer ticks. */
+const flush = () => new Promise(setImmediate);
+
+/**
+ * Advances fake time one poll interval at a time, flushing microtasks between ticks — one poll
+ * cycle per step, as the SDK runs them. A single giant tick fires dozens of interval callbacks
+ * before any getApp settles, which node's mock timers do not drive to resolution.
+ */
+async function advance(t, ms) {
+    for (let elapsed = 0; elapsed < ms; elapsed += POLL_INTERVAL) {
+        t.mock.timers.tick(POLL_INTERVAL);
+        await flush();
+    }
+}
+
+/** An active OAuth connected-account row, as the success test reads them. */
+const oauthAccount = (over = {}) => ({ auth_type: "oauth2", status: "active", connectedAt: "t1", ...over });
+
+/** Tracks a connect() promise's settled state without awaiting it (false is itself a value). */
+function track(promise) {
+    const box = { state: "pending", value: undefined };
+    promise.then(
+        (v) => { box.state = "resolved"; box.value = v; },
+        (e) => { box.state = "rejected"; box.value = e; },
+    );
+    return box;
+}
+
+/** A fake auth window whose `closed` flag and close() the test drives. */
+function fakeWindow(t, { closed = false } = {}) {
+    const handle = { closed, closeCount: 0, close() { this.closeCount += 1; this.closed = true; } };
+    withWindow(t, () => handle);
+    return handle;
+}
+
+/**
+ * Stubs fetch for the OAuth polling path: `/integrate` yields an auth_url, and every getApp (the
+ * pre-connect snapshot and each poll) yields `app(n)`, where `n` is the 0-based getApp call index
+ * (0 is the snapshot). Returning an `Error` makes that getApp reject.
+ */
+function oauthFetch(app) {
+    let n = 0;
+    const calls = [];
+    globalThis.fetch = async (url) => {
+        const u = String(url);
+        calls.push(u);
+        if (u.endsWith("/integrate")) return ok({ auth_url: "https://provider/oauth" });
+        const result = app(n++);
+        if (result instanceof Error) throw result;
+        return ok(result);
+    };
+    calls.polls = () => calls.filter((u) => u.endsWith("/application/s")).length;
+    return calls;
+}
+
+/** Starts a connect() on the OAuth path with fake interval+Date timers already enabled. */
+function startOAuth(t, params = {}) {
+    t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+    return new Refold({ token: "t" }).connect({ slug: "s", type: AuthType.OAuth2, ...params });
+}
+
+test("oauth: an active account appears → resolves true and closes the popup", async (t) => {
+    let active = false;
+    oauthFetch(() => (active ? { connected_accounts: [oauthAccount()] } : { connected_accounts: [] }));
+    const handle = fakeWindow(t);
+
+    const p = startOAuth(t);
+    await flush();                        // integrate + snapshot settle; polling starts
+    active = true;
+    t.mock.timers.tick(POLL_INTERVAL);    // one poll
+    await flush();
+
+    assert.equal(await p, true);
+    assert.equal(handle.closeCount, 1);
+});
+
+test("oauth: autoClose:false leaves the popup open on success", async (t) => {
+    oauthFetch(() => ({ connected_accounts: [oauthAccount()] }));
+    const handle = fakeWindow(t);
+
+    const p = startOAuth(t, { autoClose: false });
+    await flush();
+    t.mock.timers.tick(POLL_INTERVAL);
+    await flush();
+
+    assert.equal(await p, true);
+    assert.equal(handle.closeCount, 0);
+});
+
+test("oauth: a live handle the user closes resolves false only after the grace period", async (t) => {
+    oauthFetch(() => ({ connected_accounts: [] }));   // never connects
+    const handle = fakeWindow(t, { closed: false });
+
+    const p = startOAuth(t);
+    const box = track(p);
+    await flush();
+
+    t.mock.timers.tick(POLL_INTERVAL);     // handle seen alive → trusted
+    await flush();
+    handle.closed = true;                  // user closes the popup
+    t.mock.timers.tick(POLL_INTERVAL);     // close detected → grace starts
+    await flush();
+    assert.equal(box.state, "pending", "still pending during the grace period");
+
+    t.mock.timers.tick(POLL_GRACE);        // grace elapses
+    await flush();
+    assert.equal(await p, false);
+});
+
+test("oauth: a connection completing during the grace period still resolves true", async (t) => {
+    let active = false;
+    oauthFetch(() => (active ? { connected_accounts: [oauthAccount()] } : { connected_accounts: [] }));
+    const handle = fakeWindow(t, { closed: false });
+
+    const p = startOAuth(t);
+    await flush();
+    t.mock.timers.tick(POLL_INTERVAL);     // alive
+    await flush();
+    handle.closed = true;                  // closed; grace starts on the next tick
+    t.mock.timers.tick(POLL_INTERVAL);
+    await flush();
+    active = true;                         // connection lands during the grace window
+    t.mock.timers.tick(POLL_INTERVAL);
+    await flush();
+
+    assert.equal(await p, true);
+    assert.equal(handle.closeCount, 1);
+});
+
+test("oauth: a severed handle (reads closed at the first check) ends only at timeout, not ~9s [regression v10.6/v10.7]", async (t) => {
+    // A COOP:same-origin provider discards the window handle: it reports `closed` though the tab
+    // is open. v10.6/v10.7 broke this in both directions — ending at ~9s, then never. The handle
+    // is trusted only once seen alive, so a closed-at-first-check handle is driven solely by timeout.
+    oauthFetch(() => ({ connected_accounts: [] }));
+    fakeWindow(t, { closed: true });
+
+    const p = startOAuth(t);
+    const box = track(p);
+    await flush();
+
+    await advance(t, 3 * POLL_INTERVAL);     // ~9s — where the v10.6 bug resolved false
+    assert.equal(box.state, "pending", "a severed handle must not end the wait at ~9s");
+
+    await advance(t, DEFAULT_CONNECT_TIMEOUT + POLL_GRACE);   // only the timeout ends it
+    assert.equal(await p, false);
+});
+
+test("oauth: the default 3-minute timeout resolves false after the grace and closes the popup", async (t) => {
+    oauthFetch(() => ({ connected_accounts: [] }));   // never connects
+    const handle = fakeWindow(t, { closed: false });  // live handle, user never closes it
+
+    const p = startOAuth(t);
+    const box = track(p);
+    await flush();
+
+    await advance(t, DEFAULT_CONNECT_TIMEOUT - POLL_INTERVAL);
+    assert.equal(box.state, "pending", "pending right up to the timeout");
+
+    await advance(t, POLL_INTERVAL + POLL_GRACE);
+    assert.equal(await p, false);
+    assert.ok(handle.closeCount >= 1, "the popup is closed on timeout");
+});
+
+test("oauth: timeout:0 waits indefinitely; aborting the signal is the only exit", async (t) => {
+    oauthFetch(() => ({ connected_accounts: [] }));
+    const handle = fakeWindow(t, { closed: false });
+    const ac = new AbortController();
+
+    const p = startOAuth(t, { timeout: 0, signal: ac.signal });
+    const box = track(p);
+    await flush();
+
+    await advance(t, 2 * DEFAULT_CONNECT_TIMEOUT);   // well past 3 minutes
+    assert.equal(box.state, "pending", "timeout:0 never settles on its own");
+
+    ac.abort();
+    await flush();
+    assert.equal(await p, false);
+    assert.equal(handle.closeCount, 1);
+});
+
+test("oauth: an already-aborted signal resolves false before any request", async (t) => {
+    const calls = oauthFetch(() => ({ connected_accounts: [] }));
+    fakeWindow(t);
+    const ac = new AbortController();
+    ac.abort();
+
+    assert.equal(await startOAuth(t, { signal: ac.signal }), false);
+    assert.equal(calls.length, 0, "nothing is fetched once the signal is already aborted");
+});
+
+test("oauth: a signal aborted while /integrate is in flight resolves false", async (t) => {
+    let resolveIntegrate;
+    globalThis.fetch = async (url) => {
+        if (String(url).endsWith("/integrate")) {
+            return new Promise((r) => { resolveIntegrate = () => r(ok({ auth_url: "https://provider/oauth" })); });
+        }
+        return ok({ connected_accounts: [] });
+    };
+    const handle = fakeWindow(t);
+    const ac = new AbortController();
+
+    const p = new Refold({ token: "t" }).connect({ slug: "s", type: AuthType.OAuth2, signal: ac.signal });
+    await flush();            // /integrate is pending
+    ac.abort();              // abort before it answers
+    resolveIntegrate();      // it answers with an auth_url
+
+    assert.equal(await p, false);
+    assert.equal(handle.closeCount, 1, "the popup that opened is closed");
+});
+
+test("oauth: a signal aborted mid-poll resolves false and closes the popup", async (t) => {
+    oauthFetch(() => ({ connected_accounts: [] }));
+    const handle = fakeWindow(t, { closed: false });
+    const ac = new AbortController();
+
+    const p = startOAuth(t, { signal: ac.signal });
+    await flush();
+    await advance(t, POLL_INTERVAL);   // polling underway
+    ac.abort();
+    await flush();
+
+    assert.equal(await p, false);
+    assert.equal(handle.closeCount, 1);
+});
+
+test("oauth: two poll failures then a success resolves true", async (t) => {
+    t.mock.method(console, "error", () => {});   // the SDK logs each tolerated failure
+    oauthFetch((i) => {
+        if (i === 0) return { connected_accounts: [] };            // snapshot
+        if (i <= 2) return new Error(`flaky ${i}`);                // polls 1,2 fail
+        return { connected_accounts: [oauthAccount()] };           // poll 3 succeeds, connected
+    });
+    fakeWindow(t);
+
+    const p = startOAuth(t);
+    await flush();
+    await advance(t, 3 * POLL_INTERVAL);
+    assert.equal(await p, true);
+});
+
+test("oauth: three consecutive poll failures reject with the first error of the streak", async (t) => {
+    t.mock.method(console, "error", () => {});
+    oauthFetch((i) => (i === 0 ? { connected_accounts: [] } : new Error(`fail ${i}`)));
+    fakeWindow(t);
+
+    const p = startOAuth(t);
+    const box = track(p);
+    await flush();
+    await advance(t, 3 * POLL_INTERVAL);
+
+    assert.equal(box.state, "rejected");
+    assert.equal(box.value.message, "fail 1");
+});
+
+test("oauth: a slow status check is never overlapped by the next tick", async (t) => {
+    let release;
+    let fetches = 0;
+    globalThis.fetch = async (url) => {
+        if (String(url).endsWith("/integrate")) return ok({ auth_url: "https://provider/oauth" });
+        fetches += 1;
+        if (fetches === 1) return ok({ connected_accounts: [] });   // snapshot resolves at once
+        return new Promise((r) => { release = () => r(ok({ connected_accounts: [] })); });   // polls hang
+    };
+    fakeWindow(t, { closed: false });
+    const ac = new AbortController();
+
+    const p = startOAuth(t, { signal: ac.signal });
+    await flush();
+
+    t.mock.timers.tick(POLL_INTERVAL); await flush();   // poll A starts, hangs
+    t.mock.timers.tick(POLL_INTERVAL); await flush();   // in-flight → no poll B
+    assert.equal(fetches, 2, "no second status check while the first is in flight");
+
+    release();
+    await flush();                                      // poll A settles → in-flight clears
+    t.mock.timers.tick(POLL_INTERVAL); await flush();   // poll B is now free to run
+    assert.equal(fetches, 3);
+
+    ac.abort(); await flush(); await p;                 // settle cleanly
+});
+
+// Multi-auth success diff (item 22). The poll resolves only on a connection the pre-connect
+// snapshot did not already have live, so adding or re-authenticating one no longer resolves early.
+const multiAuthApp = (accounts) => ({ has_multi_auth_enabled: true, connected_accounts: accounts });
+
+test("oauth multi-auth: a pre-existing connection doesn't resolve; a new connection_id does [regression v10.8]", async (t) => {
+    const existing = oauthAccount({ connection_id: "c1", connectedAt: "t1" });
+    let accounts = [existing];
+    oauthFetch(() => multiAuthApp(accounts));
+    const handle = fakeWindow(t);
+
+    const p = startOAuth(t);
+    const box = track(p);
+    await flush();
+    await advance(t, 2 * POLL_INTERVAL);
+    assert.equal(box.state, "pending", "a connection already live must not resolve the wait");
+
+    accounts = [existing, oauthAccount({ connection_id: "c2", connectedAt: "t2" })];
+    await advance(t, POLL_INTERVAL);
+    assert.equal(await p, true);
+    assert.equal(handle.closeCount, 1);
+});
+
+test("oauth multi-auth: re-authenticating a connection (same id, new connectedAt) resolves true [regression v10.8]", async (t) => {
+    let accounts = [oauthAccount({ connection_id: "c1", connectedAt: "t1" })];
+    oauthFetch(() => multiAuthApp(accounts));
+    fakeWindow(t);
+
+    const p = startOAuth(t);
+    const box = track(p);
+    await flush();
+    await advance(t, POLL_INTERVAL);
+    assert.equal(box.state, "pending");
+
+    accounts = [oauthAccount({ connection_id: "c1", connectedAt: "t2" })];   // same id, fresh stamp
+    await advance(t, POLL_INTERVAL);
+    assert.equal(await p, true);
+});
+
+test("oauth multi-auth: connectionId narrows the success test to that connection [regression v10.8]", async (t) => {
+    const base = oauthAccount({ connection_id: "c1", connectedAt: "t1" });
+    let accounts = [base];
+    oauthFetch(() => multiAuthApp(accounts));
+    fakeWindow(t);
+
+    const p = startOAuth(t, { connectionId: "c2" });
+    const box = track(p);
+    await flush();
+
+    accounts = [base, oauthAccount({ connection_id: "c3", connectedAt: "t3" })];   // a different new one
+    await advance(t, POLL_INTERVAL);
+    assert.equal(box.state, "pending", "another connection must not satisfy a connectionId-scoped wait");
+
+    accounts = [...accounts, oauthAccount({ connection_id: "c2", connectedAt: "t4" })];
+    await advance(t, POLL_INTERVAL);
+    assert.equal(await p, true);
+});
+
+test("oauth multi-auth: a failed snapshot falls back to resolving on any active account [regression v10.8]", async (t) => {
+    oauthFetch((i) => (i === 0
+        ? new Error("snapshot down")
+        : multiAuthApp([oauthAccount({ connection_id: "c1", connectedAt: "t1" })])));
+    fakeWindow(t);
+
+    const p = startOAuth(t);
+    await flush();
+    await advance(t, POLL_INTERVAL);
+    assert.equal(await p, true);
+});
+
+test("oauth: without multi-auth, any active account resolves true even if it predates the connect", async (t) => {
+    // The pre-v10.8 behaviour: a non-multi-auth app ignores the snapshot diff entirely.
+    oauthFetch(() => ({ connected_accounts: [oauthAccount({ connection_id: "c1", connectedAt: "t1" })] }));
+    fakeWindow(t);
+
+    const p = startOAuth(t);
+    await flush();
+    await advance(t, POLL_INTERVAL);
+    assert.equal(await p, true);
+});
