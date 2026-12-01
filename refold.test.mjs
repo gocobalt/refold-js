@@ -974,3 +974,225 @@ test("oauth: without multi-auth, any active account resolves true even if it pre
     await advance(t, POLL_INTERVAL);
     assert.equal(await p, true);
 });
+
+// ── Other methods: wire format and errors (DEV-7913 item 23) ─────────────────
+// Expected values are the SDK's own wire format, with the documented contract quirks
+// (the `worklfow` typo, headers read by presence, the slug header, etc.) asserted explicitly.
+
+const methodOf = (call) => call.init.method ?? "GET";
+const headersOf = (call) => call.init.headers;
+
+/** Builds a Refold whose single request is captured; returns the recorded call. */
+async function capture(run, response = ok({})) {
+    const calls = stubFetch(() => response);
+    await run(new Refold({ token: "t" }), calls);
+    return calls[0];
+}
+
+test("getApp(slug) GETs the application by slug", async () => {
+    const call = await capture((r) => r.getApp("hubspot"));
+    assert.equal(methodOf(call), "GET");
+    assert.equal(pathOf(call), "/api/v2/f-sdk/application/hubspot");
+});
+
+test("disconnect: DELETEs the integration, passing auth_type and connection_id when given", async () => {
+    let call = await capture((r) => r.disconnect("hubspot"));
+    assert.equal(methodOf(call), "DELETE");
+    assert.equal(pathOf(call), "/api/v1/linked-acc/integration/hubspot");
+
+    call = await capture((r) => r.disconnect("hubspot", AuthType.KeyBased, { connectionId: "conn1" }));
+    assert.equal(pathOf(call), "/api/v1/linked-acc/integration/hubspot?auth_type=keybased&connection_id=conn1");
+});
+
+test("config: POSTs and defaults labels to an empty array", async () => {
+    let call = await capture((r) => r.config({ slug: "hubspot" }));
+    assert.equal(methodOf(call), "POST");
+    assert.equal(pathOf(call), "/api/v2/f-sdk/config");
+    assert.deepEqual(bodyOf(call), { slug: "hubspot", labels: [] });
+
+    const labels = [{ name: "stage", value: "won" }];
+    call = await capture((r) => r.config({ slug: "hubspot", labels }));
+    assert.deepEqual(bodyOf(call).labels, labels);
+});
+
+test("getConfigs: GETs the slug's configs; connection_id is sent only when set and URL-encoded", async () => {
+    let call = await capture((r) => r.getConfigs("hubspot"));
+    assert.equal(pathOf(call), "/api/v2/public/slug/hubspot/configs");
+
+    call = await capture((r) => r.getConfigs("hubspot", { connectionId: "" }));
+    assert.equal(pathOf(call), "/api/v2/public/slug/hubspot/configs", "an empty connectionId is dropped");
+
+    call = await capture((r) => r.getConfigs("hubspot", { connectionId: "a/b c" }));
+    assert.equal(pathOf(call), "/api/v2/public/slug/hubspot/configs?connection_id=a%2Fb+c");
+});
+
+test("getConfig: path includes the configId, and excludeOptions sends the disable_field_options header", async () => {
+    let call = await capture((r) => r.getConfig("hubspot", "cfg1"));
+    assert.equal(methodOf(call), "GET");
+    assert.equal(pathOf(call), "/api/v2/f-sdk/slug/hubspot/config/cfg1");
+    assert.equal(headersOf(call).disable_field_options, undefined);
+
+    call = await capture((r) => r.getConfig("hubspot", "", true, { connectionId: "conn1" }));
+    assert.equal(pathOf(call), "/api/v2/f-sdk/slug/hubspot/config?connection_id=conn1");
+    assert.equal(headersOf(call).disable_field_options, "true");
+});
+
+test("updateConfig: PUTs the payload as-is", async () => {
+    const payload = { slug: "hubspot", config_id: "cfg1", fields: { a: 1 }, workflows: [] };
+    const call = await capture((r) => r.updateConfig(payload));
+    assert.equal(methodOf(call), "PUT");
+    assert.equal(pathOf(call), "/api/v2/f-sdk/config");
+    assert.deepEqual(bodyOf(call), payload);
+});
+
+test("deleteConfig: DELETEs the config, with connection_id when scoped", async () => {
+    let call = await capture((r) => r.deleteConfig("hubspot", "cfg1"));
+    assert.equal(methodOf(call), "DELETE");
+    assert.equal(pathOf(call), "/api/v2/f-sdk/slug/hubspot/config/cfg1");
+
+    call = await capture((r) => r.deleteConfig("hubspot", "cfg1", { connectionId: "conn1" }));
+    assert.equal(pathOf(call), "/api/v2/f-sdk/slug/hubspot/config/cfg1?connection_id=conn1");
+});
+
+test("toggleConfigWorkflow: PATCHes {enabled} and returns data.workflows", async () => {
+    const workflows = [{ id: "w1", name: "W1", enabled: false }];
+    const calls = stubFetch(() => ok({ workflows }));
+    const result = await new Refold({ token: "t" }).toggleConfigWorkflow({ slug: "hubspot", config_id: "cfg1", workflow_id: "w1", enabled: false, connection_id: "conn1" });
+
+    assert.equal(methodOf(calls[0]), "PATCH");
+    assert.equal(pathOf(calls[0]), "/api/v2/public/slug/hubspot/config/cfg1/workflows/w1?connection_id=conn1");
+    assert.deepEqual(bodyOf(calls[0]), { enabled: false });
+    assert.deepEqual(result, workflows);
+});
+
+test("getConfigField: POSTs with a slug header, workflow_id/connection_id query, and the payload body", async () => {
+    const call = await capture((r) => r.getConfigField("hubspot", "field1", "wf1", { context: 1 }, { connectionId: "conn1" }));
+    assert.equal(methodOf(call), "POST");
+    assert.equal(pathOf(call), "/api/v2/public/config/field/field1?workflow_id=wf1&connection_id=conn1");
+    assert.equal(headersOf(call).slug, "hubspot");
+    assert.deepEqual(bodyOf(call), { context: 1 });
+});
+
+test("updateConfigField: PUTs {value} with a slug header", async () => {
+    const call = await capture((r) => r.updateConfigField("hubspot", "field1", 42, "wf1"));
+    assert.equal(methodOf(call), "PUT");
+    assert.equal(pathOf(call), "/api/v2/public/config/field/field1?workflow_id=wf1");
+    assert.equal(headersOf(call).slug, "hubspot");
+    assert.deepEqual(bodyOf(call), { value: 42 });
+});
+
+test("deleteConfigField: DELETEs with a slug header", async () => {
+    const call = await capture((r) => r.deleteConfigField("hubspot", "field1"));
+    assert.equal(methodOf(call), "DELETE");
+    assert.equal(pathOf(call), "/api/v2/public/config/field/field1");
+    assert.equal(headersOf(call).slug, "hubspot");
+});
+
+test("getFieldOptions: POSTs the lhs under rule_column with a slug header", async () => {
+    const call = await capture((r) => r.getFieldOptions("stage", "hubspot", "field1", "wf1"));
+    assert.equal(methodOf(call), "POST");
+    assert.equal(pathOf(call), "/api/v2/public/config/rule-engine/field1?workflow_id=wf1");
+    assert.equal(headersOf(call).slug, "hubspot");
+    assert.deepEqual(bodyOf(call), { rule_column: { lhs: "stage" } });
+});
+
+test("getWorkflows: GETs page 1, limit 100 by default and drops empty filters", async () => {
+    let call = await capture((r) => r.getWorkflows());
+    assert.equal(pathOf(call), "/api/v2/public/workflow?page=1&limit=100");
+
+    call = await capture((r) => r.getWorkflows({ page: 2, slug: "hubspot", name: "", published: true }));
+    assert.equal(pathOf(call), "/api/v2/public/workflow?page=2&limit=100&slug=hubspot&published=true");
+});
+
+test("createWorkflow: POSTs name/description/slug and unwraps data.workflow, else the raw body", async () => {
+    let calls = stubFetch(() => ok({ workflow: { _id: "1" } }));
+    let result = await new Refold({ token: "t" }).createWorkflow({ name: "N", description: "D", slug: "hubspot" });
+    assert.equal(methodOf(calls[0]), "POST");
+    assert.equal(pathOf(calls[0]), "/api/v2/public/workflow");
+    assert.deepEqual(bodyOf(calls[0]), { name: "N", description: "D", slug: "hubspot" });
+    assert.deepEqual(result, { _id: "1" });
+
+    calls = stubFetch(() => ok({ _id: "2" }));
+    result = await new Refold({ token: "t" }).createWorkflow({ name: "N" });
+    assert.deepEqual(result, { _id: "2" }, "a body without a workflow key is returned as-is");
+});
+
+test("deleteWorkflow / getWorkflowPayload / getExecution: path and method", async () => {
+    let call = await capture((r) => r.deleteWorkflow("wf1"));
+    assert.equal(methodOf(call), "DELETE");
+    assert.equal(pathOf(call), "/api/v2/public/workflow/wf1");
+
+    call = await capture((r) => r.getWorkflowPayload("wf1"));
+    assert.equal(methodOf(call), "GET");
+    assert.equal(pathOf(call), "/api/v2/public/workflow/request-structure/wf1");
+
+    call = await capture((r) => r.getExecution("ex1"));
+    assert.equal(methodOf(call), "GET");
+    assert.equal(pathOf(call), "/api/v2/public/execution/ex1");
+});
+
+test("executeWorkflow: config_id/connection_id ride as headers by presence; sync_execution is a string; the payload is the body", async () => {
+    let call = await capture((r) => r.executeWorkflow({
+        worklfow: "wf1", slug: "hubspot", sync_execution: true, config_id: "cfg1", connection_id: "conn1", payload: { a: 1 },
+    }));
+    assert.equal(methodOf(call), "POST");
+    // The input field is spelled `worklfow` — that typo is public API.
+    assert.equal(pathOf(call), "/api/v2/public/workflow/wf1/execute");
+    const headers = headersOf(call);
+    assert.equal(headers.slug, "hubspot");
+    assert.equal(headers.sync_execution, "true");
+    assert.equal(headers.config_id, "cfg1");
+    assert.equal(headers.connection_id, "conn1");
+    assert.deepEqual(bodyOf(call), { a: 1 });
+
+    // Absent config_id/connection_id are omitted (the server reads them by presence); slug defaults
+    // to "", sync_execution to "false".
+    call = await capture((r) => r.executeWorkflow({ worklfow: "wf1" }));
+    const bare = headersOf(call);
+    assert.equal(bare.slug, "");
+    assert.equal(bare.sync_execution, "false");
+    assert.equal("config_id" in bare, false);
+    assert.equal("connection_id" in bare, false);
+});
+
+test("getExecutions: GETs page 1, limit 10 by default and drops empty filters", async () => {
+    let call = await capture((r) => r.getExecutions());
+    assert.equal(pathOf(call), "/api/v2/public/execution?page=1&limit=10");
+
+    call = await capture((r) => r.getExecutions({ limit: 25, status: "COMPLETED", workflow_name: "" }));
+    assert.equal(pathOf(call), "/api/v2/public/execution?page=1&limit=25&status=COMPLETED");
+});
+
+test("every public method throws the parsed JSON error body on a 4xx", async () => {
+    const methods = [
+        ["getApps", (r) => r.getApps()],
+        ["getApp", (r) => r.getApp("s")],
+        ["disconnect", (r) => r.disconnect("s")],
+        ["config", (r) => r.config({ slug: "s" })],
+        ["getConfigs", (r) => r.getConfigs("s")],
+        ["getConfig", (r) => r.getConfig("s", "c")],
+        ["updateConfig", (r) => r.updateConfig({ slug: "s", config_id: "c", fields: {}, workflows: [] })],
+        ["deleteConfig", (r) => r.deleteConfig("s", "c")],
+        ["toggleConfigWorkflow", (r) => r.toggleConfigWorkflow({ slug: "s", config_id: "c", workflow_id: "w", enabled: true })],
+        ["getConfigField", (r) => r.getConfigField("s", "f")],
+        ["updateConfigField", (r) => r.updateConfigField("s", "f", "v")],
+        ["deleteConfigField", (r) => r.deleteConfigField("s", "f")],
+        ["getFieldOptions", (r) => r.getFieldOptions("lhs", "s", "f")],
+        ["getWorkflows", (r) => r.getWorkflows()],
+        ["createWorkflow", (r) => r.createWorkflow({ name: "n" })],
+        ["deleteWorkflow", (r) => r.deleteWorkflow("w")],
+        ["getWorkflowPayload", (r) => r.getWorkflowPayload("w")],
+        ["executeWorkflow", (r) => r.executeWorkflow({ worklfow: "w" })],
+        ["getExecutions", (r) => r.getExecutions()],
+        ["getExecution", (r) => r.getExecution("e")],
+    ];
+
+    for (const [name, call] of methods) {
+        const error = { error: "BAD_REQUEST", method: name };
+        stubFetch(() => ({ status: 400, json: async () => error }));
+        await assert.rejects(call(new Refold({ token: "t" })), (thrown) => {
+            assert.deepEqual(thrown, error);
+            return true;
+        }, `${name} should reject with the parsed body`);
+    }
+});
