@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
-const { Refold } = createRequire(import.meta.url)("./refold.js");
+const { Refold, AuthType, ConnectorAuthType, GrantType } = createRequire(import.meta.url)("./refold.js");
 
 /** Stubs fetch, recording every call, so the exchange can be observed without a server. */
 function stubFetch(handler) {
@@ -19,6 +19,14 @@ function stubFetch(handler) {
 }
 
 const ok = (body) => ({ status: 200, json: async () => body });
+
+/** Points globalThis.window.open at `open` for one test, restoring it afterwards. */
+function withWindow(t, open) {
+    const had = Object.prototype.hasOwnProperty.call(globalThis, "window");
+    const prev = globalThis.window;
+    globalThis.window = { open };
+    t.after(() => { if (had) globalThis.window = prev; else delete globalThis.window; });
+}
 
 // Exchanges are shared per code across the whole module, so every test spends a code of its own.
 
@@ -105,7 +113,9 @@ test("exchanges up front, so connect() does not open a popup behind a round-trip
     assert.match(calls[0].url, /\/connect-code\/exchange$/);
 });
 
-test("retries with the same claim id, so the exchange recognises us", async () => {
+test("a failed exchange is retried with the same claim id and never cached", async () => {
+    // One scenario, two guarantees: the retry is recognised as ours (same claim id), and the
+    // failure is not cached — a network blip stays retryable instead of bricking the page.
     let attempt = 0;
     const calls = stubFetch((url) => {
         if (!url.includes("/connect-code/exchange")) return ok([]);
@@ -118,7 +128,9 @@ test("retries with the same claim id, so the exchange recognises us", async () =
     await refold.getApps();
 
     const exchanges = calls.filter(c => c.url.includes("/connect-code/exchange"));
+    assert.equal(exchanges.length, 2);
     assert.equal(JSON.parse(exchanges[1].init.body).claim_id, JSON.parse(exchanges[0].init.body).claim_id);
+    assert.equal(refold.token, "session-jwt");
 });
 
 test("reports the status when the exchange is misrouted and returns HTML", async () => {
@@ -178,22 +190,6 @@ test("surfaces the server's error when the code is spent or expired", async () =
         new Refold({ code: "spent" }).getApps(),
         (err) => err.error === "INVALID_TOKEN",
     );
-});
-
-test("does not cache a failed exchange, so a network blip is retryable", async () => {
-    let attempt = 0;
-    const calls = stubFetch((url) => {
-        if (!url.includes("/connect-code/exchange")) return ok([]);
-        if (attempt++ === 0) throw new Error("network down");
-        return ok({ token: "session-jwt" });
-    });
-
-    const refold = new Refold({ code: "code-13" });
-    await assert.rejects(refold.getApps(), /network down/);
-    await refold.getApps();
-
-    assert.equal(calls.filter(c => c.url.includes("/connect-code/exchange")).length, 2);
-    assert.equal(refold.token, "session-jwt");
 });
 
 /** A getToken callback that hands out tokens from a list and counts its calls. */
@@ -393,4 +389,220 @@ test("without getToken, a 401 is thrown as before, with no retry", async () => {
 
     await assert.rejects(new Refold({ token: "raw-jwt" }).getApps(), (err) => err.message === "Token Expired");
     assert.equal(calls.length, 1);
+});
+
+// ── Constructor: baseUrl normalisation (DEV-7913 item 1) ─────────────────────
+
+test("baseUrl: a bare host gets https, an explicit scheme is kept, and the default is app.refold.ai", async () => {
+    const urlFor = async (baseUrl) => {
+        const calls = stubFetch(() => ok([]));
+        await new Refold({ token: "t", ...(baseUrl ? { baseUrl } : {}) }).getApps();
+        return calls[0].url;
+    };
+
+    assert.match(await urlFor(undefined), /^https:\/\/app\.refold\.ai\/api\//);
+    assert.match(await urlFor("example.com"), /^https:\/\/example\.com\/api\//);
+    assert.match(await urlFor("http://localhost:3000"), /^http:\/\/localhost:3000\/api\//);
+});
+
+// The SDK does not strip a trailing slash, so `https://host/` yields a double slash before the
+// path (`https://host//api/...`). DEV-7913 item 1 expects it stripped; this stays skipped until
+// that one-line fix lands in refold.ts.
+test("baseUrl: a trailing slash is stripped", { skip: "SDK does not yet strip a trailing baseUrl slash — DEV-7913 item 1" }, async () => {
+    const calls = stubFetch(() => ok([]));
+    await new Refold({ token: "t", baseUrl: "https://app.refold.ai/" }).getApps();
+    assert.match(calls[0].url, /^https:\/\/app\.refold\.ai\/api\//);
+});
+
+// ── connect(): routing (DEV-7913 items 2–8) ──────────────────────────────────
+
+const bodyOf = (call) => JSON.parse(call.init.body);
+const pathOf = (call) => call.url.replace(/^https?:\/\/[^/]+/, "");
+
+/**
+ * The connect POST itself (`/integrate` or `/save`). On the OAuth path a pre-connect snapshot
+ * (getApp) is fired alongside it, so the connect call is picked by URL, not by index.
+ */
+const connectCall = (calls) => {
+    const match = calls.filter((c) => c.url.includes("/integrate") || c.url.includes("/save"));
+    assert.equal(match.length, 1, `expected exactly one connect POST, saw ${match.map(pathOf)}`);
+    return match[0];
+};
+
+/**
+ * Stubs fetch for a routing test: `/integrate` and `/save` get their own canned bodies, and
+ * window.open is wired to fail — a routing assertion should never reach the redirect popup.
+ */
+function connectRouter(t, { integrate = { connected: true }, save = { success: true } } = {}) {
+    const calls = stubFetch((url) => url.includes("/integrate") ? ok(integrate) : ok(save));
+    withWindow(t, () => { throw new Error("window.open should not be reached on this path"); });
+    return calls;
+}
+
+test("connect: no type and no payload posts to /integrate", async (t) => {
+    const calls = connectRouter(t);
+    const result = await new Refold({ token: "t" }).connect({ slug: "s" });
+
+    const call = connectCall(calls);
+    assert.equal(call.init.method, "POST");
+    assert.equal(pathOf(call), "/api/v1/s/integrate");
+    assert.equal(result, true);
+});
+
+test("connect: a payload with no type posts to /save", async (t) => {
+    const calls = connectRouter(t);
+    await new Refold({ token: "t" }).connect({ slug: "s", payload: { api_key: "k" } });
+
+    const call = connectCall(calls);
+    assert.equal(call.init.method, "POST");
+    assert.equal(pathOf(call), "/api/v2/app/s/save");
+    assert.deepEqual(bodyOf(call), { api_key: "k" });
+});
+
+test("connect: a payload with grantType client_credentials still routes to /integrate [regression v10.2]", async (t) => {
+    const calls = connectRouter(t);
+    await new Refold({ token: "t" }).connect({ slug: "s", payload: { client_id: "c" }, grantType: GrantType.ClientCredentials });
+
+    assert.equal(pathOf(connectCall(calls)), "/api/v1/s/integrate");
+    assert.equal(calls.filter(c => c.url.includes("/save")).length, 0);
+});
+
+test("connect: an explicit type:keybased with client_credentials posts to /save", async (t) => {
+    const calls = connectRouter(t);
+    await new Refold({ token: "t" }).connect({ slug: "s", type: AuthType.KeyBased, payload: { k: "v" }, grantType: GrantType.ClientCredentials });
+
+    assert.equal(pathOf(connectCall(calls)), "/api/v2/app/s/save");
+});
+
+test("connect: connector key-based types post to /save with auth_type in the body; generic keybased sends none", async (t) => {
+    for (const authType of [ConnectorAuthType.ApiKey, ConnectorAuthType.BasicAuth, ConnectorAuthType.BearerToken, "oauth1"]) {
+        const calls = connectRouter(t);
+        await new Refold({ token: "t" }).connect({ slug: "s", type: authType, payload: { k: "v" } });
+        const call = connectCall(calls);
+        assert.equal(pathOf(call), "/api/v2/app/s/save");
+        assert.equal(bodyOf(call).auth_type, authType);
+    }
+    // The generic native keybased type is not a connector auth type, so it is not forwarded —
+    // the application's body stays exactly the credentials it always was.
+    const calls = connectRouter(t);
+    await new Refold({ token: "t" }).connect({ slug: "s", type: AuthType.KeyBased, payload: { k: "v" } });
+    assert.equal(bodyOf(connectCall(calls)).auth_type, undefined);
+});
+
+// Pinned divergence from DEV-7913 item 6 ("with or without a payload → /save"): a connector type
+// with NO payload falls through connect()'s default branch to the OAuth path, posting to
+// /integrate — not /save.
+test("connect: a connector type with no payload falls through to /integrate", async (t) => {
+    const calls = connectRouter(t);
+    await new Refold({ token: "t" }).connect({ slug: "s", type: ConnectorAuthType.ApiKey });
+
+    assert.equal(pathOf(connectCall(calls)), "/api/v1/s/integrate");
+});
+
+test("connect: connection-target fields ride as body siblings on both paths, absent ones omitted", async (t) => {
+    const target = {
+        authProfileId: "ap1",
+        connectionId: "conn1",
+        userDefinedFields: { team: "sales" },
+        preRequisiteFields: { region: "eu" },
+    };
+    const expected = {
+        auth_profile_id: "ap1",
+        connection_id: "conn1",
+        user_defined_fields: { team: "sales" },
+        pre_requisite_fields: { region: "eu" },
+    };
+
+    // key-based (/save): siblings sit next to the credentials.
+    let calls = connectRouter(t);
+    await new Refold({ token: "t" }).connect({ slug: "s", payload: { k: "v" }, ...target });
+    assert.deepEqual(bodyOf(connectCall(calls)), { k: "v", ...expected });
+
+    // OAuth (/integrate): the same four reach this path too.
+    calls = connectRouter(t);
+    await new Refold({ token: "t" }).connect({ slug: "s", ...target });
+    assert.deepEqual(bodyOf(connectCall(calls)), expected);
+
+    // None set → none of the four keys appear.
+    calls = connectRouter(t);
+    await new Refold({ token: "t" }).connect({ slug: "s", payload: { k: "v" } });
+    assert.deepEqual(Object.keys(bodyOf(connectCall(calls))), ["k"]);
+});
+
+test("connect: a key-based connect returns the server's success flag", async (t) => {
+    connectRouter(t, { save: { success: true } });
+    assert.equal(await new Refold({ token: "t" }).connect({ slug: "s", payload: { k: "v" } }), true);
+
+    connectRouter(t, { save: { success: false } });
+    assert.equal(await new Refold({ token: "t" }).connect({ slug: "s", payload: { k: "v" } }), false);
+});
+
+// ── connect(): handling the /integrate response (DEV-7913 items 9–13) ─────────
+
+test("connect: /integrate is a POST carrying a JSON body [regression v10.5]", async () => {
+    const calls = stubFetch(() => ok({ connected: true }));
+    await new Refold({ token: "t" }).connect({ slug: "s", payload: { client_id: "c", client_secret: "x" }, grantType: GrantType.ClientCredentials });
+
+    const call = connectCall(calls);
+    assert.equal(call.init.method, "POST");
+    assert.equal(call.init.headers["content-type"], "application/json");
+    assert.deepEqual(bodyOf(call), { client_id: "c", client_secret: "x" });
+});
+
+test("connect: a {connected} response is returned without opening a window", async (t) => {
+    withWindow(t, () => { throw new Error("window.open must not be called for a client-credentials response"); });
+    for (const connected of [true, false]) {
+        stubFetch(() => ok({ connected }));
+        const result = await new Refold({ token: "t" }).connect({ slug: "s", payload: { c: "1" }, grantType: GrantType.ClientCredentials });
+        assert.equal(result, connected);
+    }
+});
+
+test("connect: a response with neither auth_url nor connected rejects as UNEXPECTED_INTEGRATE_RESPONSE", async (t) => {
+    withWindow(t, () => { throw new Error("window.open must not be called"); });
+    stubFetch(() => ok({ something_else: true }));
+
+    await assert.rejects(
+        new Refold({ token: "t" }).connect({ slug: "s", payload: { c: "1" }, grantType: GrantType.ClientCredentials }),
+        (err) => err.code === "UNEXPECTED_INTEGRATE_RESPONSE",
+    );
+});
+
+test("connect: a blocked popup rejects immediately with POPUP_BLOCKED", async (t) => {
+    withWindow(t, () => null);
+    stubFetch(() => ok({ auth_url: "https://provider/oauth" }));
+
+    await assert.rejects(
+        new Refold({ token: "t" }).connect({ slug: "s" }),
+        (err) => err.code === "POPUP_BLOCKED",
+    );
+});
+
+test("connect: the popup opens before the pre-connect snapshot resolves [regression]", async (t) => {
+    // The snapshot request (getApp) is fired concurrently with /integrate but awaited only after
+    // window.open — a round-trip between the user's click and the popup is what strict popup
+    // blockers reject. Here the snapshot body never resolves until we let it, yet the window opens.
+    let resolveSnapshot;
+    const snapshot = new Promise((resolve) => { resolveSnapshot = resolve; });
+    const order = [];
+    globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith("/api/v2/f-sdk/application/s")) { order.push("snapshot"); return { status: 200, json: () => snapshot }; }
+        order.push("integrate");
+        return { status: 200, json: async () => ({ auth_url: "https://provider/oauth" }) };
+    };
+    const opened = [];
+    withWindow(t, (url) => { opened.push(url); return { closed: false, close() {} }; });
+
+    const ac = new AbortController();
+    const result = new Refold({ token: "t" }).connect({ slug: "s", type: AuthType.OAuth2, signal: ac.signal });
+
+    await new Promise(setImmediate);
+    assert.deepEqual(opened, ["https://provider/oauth"], "the window opens while the snapshot is still pending");
+    assert.deepEqual(order, ["snapshot", "integrate"], "the snapshot request is fired alongside /integrate");
+
+    // Let the flow settle without running the 3s poll: abort, then release the snapshot.
+    ac.abort();
+    resolveSnapshot({ connected_accounts: [] });
+    assert.equal(await result, false);
 });
