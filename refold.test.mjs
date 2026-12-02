@@ -439,12 +439,15 @@ function connectRouter(t, { integrate = { connected: true }, save = { success: t
     return calls;
 }
 
-test("connect: no type and no payload posts to /integrate", async (t) => {
+// The redirect grant is the path v10.5 flipped from `GET /integrate?...` to a POST with a JSON
+// body (M2M already POSTed), so this — not the client-credentials test below — is the v10.5 guard.
+test("connect: no type and no payload posts to /integrate [regression v10.5]", async (t) => {
     const calls = connectRouter(t);
     const result = await new Refold({ token: "t" }).connect({ slug: "s" });
 
     const call = connectCall(calls);
     assert.equal(call.init.method, "POST");
+    assert.equal(call.init.headers["content-type"], "application/json", "a JSON body, not a GET query string");
     assert.equal(pathOf(call), "/api/v1/s/integrate");
     assert.equal(result, true);
 });
@@ -539,7 +542,9 @@ test("connect: a key-based connect returns the server's success flag", async (t)
 
 // ── connect(): handling the /integrate response (DEV-7913 items 9–13) ─────────
 
-test("connect: /integrate is a POST carrying a JSON body [regression v10.5]", async () => {
+// Wire-format check for the client-credentials path. Not a v10.5 guard: M2M POSTed before v10.5
+// too, so this passes on pre-fix code. The v10.5 regression guard is the redirect test above.
+test("connect: a client-credentials /integrate POSTs the fields as a JSON body", async () => {
     const calls = stubFetch(() => ok({ connected: true }));
     await new Refold({ token: "t" }).connect({ slug: "s", payload: { client_id: "c", client_secret: "x" }, grantType: GrantType.ClientCredentials });
 
@@ -702,7 +707,10 @@ test("oauth: autoClose:false leaves the popup open on success", async (t) => {
     assert.equal(handle.closeCount, 0);
 });
 
-test("oauth: a live handle the user closes resolves false only after the grace period", async (t) => {
+// v10.6 stopped ending the wait when the handle reports closed; v10.7 restored it for a handle
+// first seen alive. This live-then-closed case is what distinguishes them, so it is the v10.7 guard
+// (on pre-v10.7 code the wait never ends here). Pair with the severed-handle test below (v10.6).
+test("oauth: a live handle the user closes resolves false only after the grace period [regression v10.7]", async (t) => {
     oauthFetch(() => ({ connected_accounts: [] }));   // never connects
     const handle = fakeWindow(t, { closed: false });
 
@@ -742,10 +750,12 @@ test("oauth: a connection completing during the grace period still resolves true
     assert.equal(handle.closeCount, 1);
 });
 
-test("oauth: a severed handle (reads closed at the first check) ends only at timeout, not ~9s [regression v10.6/v10.7]", async (t) => {
-    // A COOP:same-origin provider discards the window handle: it reports `closed` though the tab
-    // is open. v10.6/v10.7 broke this in both directions — ending at ~9s, then never. The handle
-    // is trusted only once seen alive, so a closed-at-first-check handle is driven solely by timeout.
+test("oauth: a severed handle (reads closed at the first check) ends only at timeout, not ~9s [regression v10.6]", async (t) => {
+    // A COOP:same-origin provider discards the window handle: it reports `closed` though the tab is
+    // open. Before v10.6 the first tick (3s) latched the grace and the wait resolved false at ~9s.
+    // The handle is trusted only once seen alive, so a closed-at-first-check handle rides the
+    // timeout. (The v10.7 half — a handle seen alive then closed must end — is the paired test above.)
+    // Verify against pre-v10.6 code, where this fails cleanly at the 9s assertion.
     oauthFetch(() => ({ connected_accounts: [] }));
     fakeWindow(t, { closed: true });
 
@@ -952,7 +962,9 @@ test("oauth multi-auth: connectionId narrows the success test to that connection
     assert.equal(await p, true);
 });
 
-test("oauth multi-auth: a failed snapshot falls back to resolving on any active account [regression v10.8]", async (t) => {
+// Not a v10.8 regression guard: a failed snapshot falls back to the pre-v10.8 "any active account"
+// behaviour, so pre-v10.8 code behaves the same here. The v10.8 guards are the three diff tests above.
+test("oauth multi-auth: a failed snapshot falls back to resolving on any active account", async (t) => {
     oauthFetch((i) => (i === 0
         ? new Error("snapshot down")
         : multiAuthApp([oauthAccount({ connection_id: "c1", connectedAt: "t1" })])));
