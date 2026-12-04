@@ -1,0 +1,6 @@
+[
+  { "id": "workspace", "source": "workspace", "checks": ["load", "construct"] },
+  { "id": "10.7.0", "source": "ref:10.7.0", "checks": ["load", "construct"] },
+  { "id": "10.5.0", "source": "ref:10.5.0", "checks": ["load", "construct"] },
+  { "id": "10.9.0-beta.1", "source": "ref:10.9.0-beta.1", "checks": ["load", "construct"] }
+]

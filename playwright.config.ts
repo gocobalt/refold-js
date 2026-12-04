@@ -26,7 +26,7 @@ export default defineConfig({
     webServer: {
         // Rebuild the SDK bundle before serving, so running a spec directly (not just `npm run test:e2e`)
         // never tests a stale or missing e2e/harness/refold.global.js.
-        command: "node e2e/harness/build.mjs && node e2e/harness/serve.mjs",
+        command: "node e2e/harness/build.mjs && node e2e/harness/vendor-versions.mjs && node e2e/harness/serve.mjs",
         url: `http://localhost:${PORT}`,
         reuseExistingServer: !process.env.CI,
         env: { E2E_PORT: String(PORT) },
