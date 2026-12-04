@@ -1,7 +1,11 @@
 # Testing multiple SDK versions — implementation brief
 
-Status: **final, scoped for implementation.** Rewritten 2026-12-04 around the actual requirement
-(below). Every repo claim here was checked against `feature/dev-7913-...` and `origin/main` on 2026-12-04.
+Status: **implemented 2026-12-04.** The multi-version smoke described below is built and passing on
+chromium + webkit: `e2e/harness/versions.json` (the version/check list), `e2e/harness/vendor-versions.mjs`
+(the loader), `e2e/harness/version-smoke.html` (the shim page), `e2e/version-smoke.spec.ts` (the spec);
+wired via the Playwright `webServer` command, `resolveJsonModule` in `e2e/tsconfig.json`, `fetch-depth: 0`
+on the `e2e-smoke` CI checkout, and `e2e/harness/vendor/` gitignored. This doc remains the rationale.
+Every repo claim here was checked against the repo on 2026-12-04.
 
 ## The requirement
 
