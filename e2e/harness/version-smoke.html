@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SDK version smoke</title>
+<!-- Loads one vendored SDK version via the real browser-consumer path: a raw <script> plus the
+     `var exports = {}` shim, reaching exports.Refold (NOT window.RefoldSDK, which is the esbuild
+     harness only). The ?bundle= query names which vendored file under e2e/harness/ to load.
+     The server (serve.mjs) 403s anything outside e2e/harness/, so the src cannot traverse out. -->
+<script>var exports = {};</script>
+<script>
+  (function () {
+    var bundle = new URLSearchParams(location.search).get("bundle");
+    if (!bundle) { window.__smoke = { loaded: false, error: "no ?bundle= given" }; return; }
+    var s = document.createElement("script");
+    s.src = bundle;
+    s.onload = function () {
+      var ctor = (window.exports && window.exports.Refold) || window.Refold;
+      window.__smoke = { loaded: true, ctor: typeof ctor };
+    };
+    s.onerror = function () { window.__smoke = { loaded: false, error: "script load failed: " + bundle }; };
+    document.head.appendChild(s);
+  })();
+</script>
