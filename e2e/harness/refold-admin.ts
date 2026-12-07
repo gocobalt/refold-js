@@ -27,6 +27,43 @@ export async function mintSessionToken(cfg: E2EConfig, linkedAccount = cfg.linke
     return data.token;
 }
 
+/**
+ * Mints a single-use connect code for a linked account — what a customer's backend bakes into a
+ * connect-portal URL (`/connect/<code>`) instead of putting the session token in the URL. The SDK
+ * is given this via `{ code }` and trades it for a token at `/connect-code/exchange` on construct.
+ * POST /api/v2/public/connect-code (org API key). The code is spendable exactly once.
+ */
+export async function mintConnectCode(cfg: E2EConfig, linkedAccount = cfg.linkedAccount): Promise<string> {
+    const res = await fetch(`${cfg.baseURL}/api/v2/public/connect-code`, {
+        method: "POST",
+        headers: headers(cfg),
+        body: JSON.stringify({ linked_account_id: linkedAccount }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { code?: unknown };
+    if (!res.ok || typeof data.code !== "string") {
+        throw new Error(`connect-code mint failed: ${res.status} ${JSON.stringify(data)}`);
+    }
+    return data.code;
+}
+
+/**
+ * Spends a connect code against the public exchange, the same route the SDK uses — so a test can
+ * burn a code before handing the spent one to the SDK. Returns the session token on success; throws
+ * with the HTTP status on a rejection (a spent/expired code answers 400 INVALID_TOKEN).
+ */
+export async function exchangeConnectCode(cfg: E2EConfig, code: string): Promise<string> {
+    const res = await fetch(`${cfg.baseURL}/api/v2/public/connect-code/exchange`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { token?: unknown };
+    if (!res.ok || typeof data.token !== "string") {
+        throw new Error(`connect-code exchange failed: ${res.status} ${JSON.stringify(data)}`);
+    }
+    return data.token;
+}
+
 interface Integration { type?: string; connection_id?: string; status?: string; reauth_required?: boolean }
 
 /** The connections currently on a linked account. Throws on a failed response so a 401/5xx isn't read as "no connections". */

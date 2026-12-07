@@ -49,6 +49,9 @@ test.describe("multi-auth (Jira)", () => {
         expect(after[0].connectedAt).not.toBe(before.connectedAt);
     });
 
-    // Needs TWO distinct connections (a second Jira site/account) — see note above.
+    // Needs TWO distinct connections (a second Jira site/account) — see note above. Both halves do:
+    // "removes only that connection" needs two to tell apart, and the "refused without a connectionId"
+    // 400 only fires when the server can't choose, i.e. with ≥2 live connections — at 0 it answers 404
+    // INTEGRATION_NOT_FOUND, not the 400 refusal (verified on UAT), so one connection can't prove it.
     test.fixme("18. disconnect(connectionId) removes only that connection; disconnect() without one is refused", async () => {});
 });
