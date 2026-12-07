@@ -16,6 +16,7 @@ export declare enum ConnectorAuthType {
     ApiKey = "api_key",
     BasicAuth = "basic_auth",
     BearerToken = "bearer_token",
+    OAuth1 = "oauth1",
     NoAuth = "noauth"
 }
 export declare enum AuthStatus {

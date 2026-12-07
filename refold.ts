@@ -19,6 +19,7 @@ export enum ConnectorAuthType {
     ApiKey = "api_key",
     BasicAuth = "basic_auth",
     BearerToken = "bearer_token",
+    OAuth1 = "oauth1",
     NoAuth = "noauth",
 }
 
@@ -621,11 +622,14 @@ class Refold {
      * @param {String} [options.baseUrl=https://app.refold.ai] The base URL of the Refold API.
      */
     constructor(options: RefoldOptions = {}) {
-        this.baseUrl = options.baseUrl
+        this.baseUrl = (options.baseUrl
             ?   /^https?:\/\//.test(options.baseUrl)
                 ?   options.baseUrl
                 :   "https://" + options.baseUrl
-            :   "https://app.refold.ai";
+            :   "https://app.refold.ai")
+            // Strip trailing slashes so `baseUrl: "https://host/"` never yields `https://host//api/...`,
+            // which a strict proxy or router can 404.
+            .replace(/\/+$/, "");
         this.token = options.token || "";
         this.getToken = options.getToken;
         // A callback can always fetch a fresh token, so it supersedes a code that is spent once.
@@ -1164,7 +1168,11 @@ class Refold {
                 // must not be mistaken for a key-based connect.
                 if (grantType === GrantType.ClientCredentials)
                     return this.oauth({ slug, payload, grantType, autoClose, timeout, signal, ...target });
-                if (payload) return this.keybased({ slug, payload, authType: type, ...target });
+                // An explicit connector auth type (api_key / basic_auth / bearer_token / oauth1) is
+                // key-based even with no payload: route it to /save so the server answers a clear
+                // "missing credentials" error, not a misleading "oauth2 not supported" 400 from
+                // /integrate. Only a bare connect with neither type nor payload is a redirect OAuth.
+                if (type || payload) return this.keybased({ slug, payload, authType: type, ...target });
                 return this.oauth({ slug, grantType, autoClose, timeout, signal, ...target });
         }
     }

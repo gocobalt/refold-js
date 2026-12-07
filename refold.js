@@ -42,6 +42,7 @@ var ConnectorAuthType;
     ConnectorAuthType["ApiKey"] = "api_key";
     ConnectorAuthType["BasicAuth"] = "basic_auth";
     ConnectorAuthType["BearerToken"] = "bearer_token";
+    ConnectorAuthType["OAuth1"] = "oauth1";
     ConnectorAuthType["NoAuth"] = "noauth";
 })(ConnectorAuthType || (exports.ConnectorAuthType = ConnectorAuthType = {}));
 var AuthStatus;
@@ -106,11 +107,14 @@ class Refold {
     constructor(options = {}) {
         /** When the token expires, in epoch milliseconds. `Infinity` when its lifetime is unknown. */
         this.tokenExpiresAt = Infinity;
-        this.baseUrl = options.baseUrl
+        this.baseUrl = (options.baseUrl
             ? /^https?:\/\//.test(options.baseUrl)
                 ? options.baseUrl
                 : "https://" + options.baseUrl
-            : "https://app.refold.ai";
+            : "https://app.refold.ai")
+            // Strip trailing slashes so `baseUrl: "https://host/"` never yields `https://host//api/...`,
+            // which a strict proxy or router can 404.
+            .replace(/\/+$/, "");
         this.token = options.token || "";
         this.getToken = options.getToken;
         // A callback can always fetch a fresh token, so it supersedes a code that is spent once.
@@ -575,7 +579,11 @@ class Refold {
                     // must not be mistaken for a key-based connect.
                     if (grantType === GrantType.ClientCredentials)
                         return this.oauth(Object.assign({ slug, payload, grantType, autoClose, timeout, signal }, target));
-                    if (payload)
+                    // An explicit connector auth type (api_key / basic_auth / bearer_token / oauth1) is
+                    // key-based even with no payload: route it to /save so the server answers a clear
+                    // "missing credentials" error, not a misleading "oauth2 not supported" 400 from
+                    // /integrate. Only a bare connect with neither type nor payload is a redirect OAuth.
+                    if (type || payload)
                         return this.keybased(Object.assign({ slug, payload, authType: type }, target));
                     return this.oauth(Object.assign({ slug, grantType, autoClose, timeout, signal }, target));
             }
