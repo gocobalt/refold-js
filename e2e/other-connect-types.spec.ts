@@ -79,5 +79,39 @@ test.describe("other connect types", () => {
 
     test.afterAll(async () => { await disconnect(cfg, "monday"); await disconnect(cfg, "auth0"); });
 
-    test.fixme("15. key-based connector with an explicit type and no payload → a clear 'missing credentials' error [needs DEV-7912]", async () => {});
+    // DEV-7912 (PR #28) routing fix: an explicit connector auth type with no payload is key-based,
+    // so connect() must POST to /save — which answers an auth-type-specific error — instead of the
+    // oauth /integrate path, whose error ("not an oauth2 profile") misleads. No UAT app returns a
+    // clean 4xx "missing credentials" for an empty key-based save (the server answers 404 for a
+    // missing profile, 500 for an external health check, or even 200), so this asserts the behaviour
+    // the fix actually owns — the ROUTE taken and that the surfaced error names the real auth type —
+    // rather than a brittle status. A main build (no fix) takes /integrate and fails this. [needs DEV-7912]
+    test("15. explicit key-based type with no payload routes to /save and surfaces the key-based error, not an oauth2 one [needs DEV-7912]", async ({ page }) => {
+        const slug = "snowflake"; // key-based app whose default profile is not api_key → /save answers a clear api_key-specific error
+        const token = await mintSessionToken(cfg);
+
+        const hits: string[] = [];
+        await page.route("**/api/v2/app/*/save", async (route) => { hits.push("save"); await route.continue(); });
+        await page.route("**/api/v1/*/integrate", async (route) => { hits.push("integrate"); await route.continue(); });
+
+        await page.goto(`/?baseUrl=${encodeURIComponent(cfg.baseURL)}&token=${encodeURIComponent(token)}`);
+        const result = await page.evaluate(async (slug) => {
+            const refold = (window as unknown as { __refold: { connect: (p: unknown) => Promise<boolean> } }).__refold;
+            try { return { ok: true as const, value: await refold.connect({ slug, type: "api_key" }) }; }
+            catch (e) {
+                const err = e as { status_code?: number; error?: string; message?: string };
+                return { ok: false as const, status: err?.status_code, code: err?.error, message: err?.message ?? JSON.stringify(e) };
+            }
+        }, slug);
+
+        // The fix: key-based routing (/save), never the oauth /integrate path.
+        expect(hits, "connect must POST to /save").toContain("save");
+        expect(hits, "connect must NOT take the oauth /integrate path").not.toContain("integrate");
+        // The surfaced error is the key-based one (names the explicit auth type), not an oauth2 error.
+        expect(result.ok, `expected a rejection, got ${JSON.stringify(result)}`).toBe(false);
+        if (!result.ok) {
+            expect(result.message ?? "", `error should name the key-based auth type: ${JSON.stringify(result)}`).toMatch(/api_key/i);
+            expect(result.message ?? "").not.toMatch(/oauth2/i);
+        }
+    });
 });

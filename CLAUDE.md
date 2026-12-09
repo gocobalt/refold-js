@@ -84,7 +84,7 @@ const refold = new Refold({ code?: string, token?: string, getToken?: () => Prom
 
 ```typescript
 enum AuthType { OAuth2 = "oauth2", KeyBased = "keybased" }
-enum ConnectorAuthType { OAuth2 = "oauth2", ApiKey = "api_key", BasicAuth = "basic_auth", BearerToken = "bearer_token", NoAuth = "noauth" }
+enum ConnectorAuthType { OAuth2 = "oauth2", ApiKey = "api_key", BasicAuth = "basic_auth", BearerToken = "bearer_token", OAuth1 = "oauth1", NoAuth = "noauth" }
 enum AuthStatus { Active = "active", Expired = "expired" }
 enum GrantType { AuthorizationCode = "authorization_code", AuthorizationCodePKCE = "authorization_code_pkce", ClientCredentials = "client_credentials" }
 ```
@@ -120,8 +120,8 @@ All 4xx/5xx HTTP responses throw the parsed JSON error response. No try/catch in
 All requests include `Authorization: Bearer ${token}`:
 - Auth service: `/api/v3/org/basics`, `/api/v2/public/linked-account`, `/api/v2/public/connect-code/exchange` (**POST**, unauthenticated, trades a single-use connect code for a session token)
 - Apps: `/api/v2/f-sdk/application`, `/api/v1/{slug}/integrate` (**POST** with a JSON body; answers `{ auth_url }` for a redirect grant or `{ connected }` for M2M), `/api/v2/app/{slug}/save`
-- Config: `/api/v2/f-sdk/config`, `/api/v2/f-sdk/slug/{slug}/config/{configId}`, `/api/v2/public/config/field/{fieldId}`, `/api/v2/public/slug/{slug}/config/{configId}/workflows/{workflowId}` (**PATCH** toggle workflow enabled state)
-- Workflows: `/api/v2/public/workflow`, `/api/v2/public/workflow/{id}/execute`
+- Config: `/api/v2/f-sdk/config`, `/api/v2/public/slug/{slug}/configs` (list), `/api/v2/f-sdk/slug/{slug}/config/{configId}`, `/api/v2/public/config/field/{fieldId}`, `/api/v2/public/config/rule-engine/{fieldId}` (rule-engine field options), `/api/v2/public/slug/{slug}/config/{configId}/workflows/{workflowId}` (**PATCH** toggle workflow enabled state)
+- Workflows: `/api/v2/public/workflow`, `/api/v2/public/workflow/{id}/execute`, `/api/v2/public/workflow/request-structure/{workflowId}` (payload schema)
 - Executions: `/api/v2/public/execution`
 
 ### Browser & Node Compatibility
