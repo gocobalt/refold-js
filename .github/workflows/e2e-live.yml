@@ -89,8 +89,9 @@ jobs:
           SUMMARY: ${{ needs.e2e-live.outputs.summary }}
         run: |
           [ -n "$SLACK_WEBHOOK" ] || { echo "::warning::SLACK_WEBHOOK_URL is not set; no alert sent."; exit 0; }
-          # Empty when e2e-live was cancelled before the summary step ran.
-          detail="${SUMMARY:-The run was cancelled or timed out before tests finished.}"
+          # Empty when e2e-live was cancelled before the summary step ran, or when GitHub dropped the
+          # output because it matched a secret.
+          detail="${SUMMARY:-No test summary is available — see the run.}"
           payload=$(jq -n --arg url "$RUN_URL" --arg detail "$detail" \
             '{ text: (":x: *Live E2E failed* — refold-js nightly\n" + $detail + "\n<" + $url + "|View run>") }')
           curl -fsS -X POST "$SLACK_WEBHOOK" -H "Content-Type: application/json" -d "$payload"

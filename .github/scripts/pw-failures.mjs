@@ -20,8 +20,9 @@ let report;
 try {
   report = JSON.parse(readFileSync(path, "utf8"));
 } catch {
-  // The run was cancelled or timed out before Playwright wrote a report.
-  console.log("No test report was produced — the run was cancelled or timed out before tests finished.");
+  // No report: a setup step failed (secrets, npm ci, browser install), or the run timed out or was
+  // cancelled before Playwright wrote one.
+  console.log("No test report was produced — the run failed, timed out or was cancelled before the tests finished.");
   process.exit(0);
 }
 
@@ -30,6 +31,12 @@ const passed = stats.expected ?? 0;
 const failed = stats.unexpected ?? 0;
 const flaky = stats.flaky ?? 0;
 const skipped = stats.skipped ?? 0;
+// Errors outside any test — a spec that fails to load, the web server not starting, a global setup
+// throwing. Playwright then runs no tests and reports them here, with every count at 0.
+const errors = report.errors?.length ?? 0;
+
+// Slack mrkdwn treats &, < and > as control characters (titles such as "/connect/<code>").
+const escape = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 // A failed test has status "unexpected". Suites nest, so walk recursively; each
 // spec carries one `tests[]` entry per project (projectName tells chromium from webkit).
@@ -49,10 +56,13 @@ const walk = (suites = []) => {
 walk(report.suites);
 
 const counts = `*${failed} failed*, ${passed} passed, ${skipped} skipped${flaky ? `, ${flaky} flaky` : ""}`;
+const errorLine = errors
+  ? `*${errors} error${errors === 1 ? "" : "s"} outside the tests* (a spec failed to load, the web server didn't start, …)`
+  : "";
 
 const lines = failures
   .slice(0, MAX_LISTED)
-  .map((f) => `• ${f.title}${f.project ? ` (${f.project})` : ""}`);
+  .map((f) => `• ${escape(f.title)}${f.project ? ` (${f.project})` : ""}`);
 if (failures.length > MAX_LISTED) lines.push(`…and ${failures.length - MAX_LISTED} more`);
 
-console.log([counts, ...lines].join("\n"));
+console.log([counts, errorLine, ...lines].filter(Boolean).join("\n"));
